@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Converter">
+<link rel="apple-touch-icon" href="icon.png">
+<title>Converter</title>
+<style>
+:root{color-scheme:light dark}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+body{margin:0;font:17px -apple-system,system-ui,sans-serif;padding:calc(env(safe-area-inset-top) + 16px) 16px calc(env(safe-area-inset-bottom) + 24px)}
+h1{margin:0 0 16px;font-size:28px;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
+input,select,button{font:inherit;width:100%;padding:12px;margin:0 0 10px;border-radius:10px;border:1px solid #8886;background:#8881;color:inherit}
+.row{display:flex;gap:8px}
+#out{font-size:34px;text-align:center;padding:16px;word-break:break-all}
+#grid{display:grid;grid-template-columns:repeat(3,1fr);gap:4px}
+#grid img{width:100%;aspect-ratio:1;object-fit:cover}
+#viewer{position:fixed;inset:0;background:#000;color:#fff;display:flex;flex-direction:column;padding:env(safe-area-inset-top) 8px env(safe-area-inset-bottom)}
+#big{flex:1;min-height:0;width:100%;object-fit:contain}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<section id="conv">
+<h1 id="title">Converter</h1>
+<select id="kind"></select>
+<input id="val" type="number" inputmode="decimal" placeholder="Value">
+<div class="row"><select id="from"></select><select id="to"></select></div>
+<div id="out">0</div>
+</section>
+
+<section id="lock" hidden>
+<h1 id="lockTitle"></h1>
+<input id="pass" type="password" placeholder="Passcode" autocomplete="off">
+<input id="pass2" type="password" placeholder="Repeat passcode" autocomplete="off">
+<button id="go">Continue</button>
+<button id="cancel">Back</button>
+</section>
+
+<section id="home" hidden>
+<h1>Collections</h1>
+<div id="list"></div>
+<button id="newCol">+ New collection</button>
+<button id="lockNow">Lock</button>
+</section>
+
+<section id="col" hidden>
+<h1 id="colName"></h1>
+<div class="row"><button id="back">Back</button><button id="rename">Rename</button><button id="delCol">Delete</button></div>
+<button id="add">+ Add images</button>
+<input id="file" type="file" accept="image/*" multiple hidden>
+<div id="grid"></div>
+</section>
+
+<div id="viewer" hidden>
+<img id="big" alt="">
+<div class="row"><button id="prev">‹</button><button id="close">Close</button><button id="next">›</button></div>
+<div class="row"><button id="save">Save copy</button><button id="del">Delete</button></div>
+</div>
+
+<script>
+const $=id=>document.getElementById(id);
+
+const U={Length:{m:1,km:1000,cm:.01,ft:.3048,in:.0254,mi:1609.344},
+Weight:{kg:1,g:.001,lb:.45359237,oz:.028349523125},
+Volume:{L:1,mL:.001,gal:3.785411784,cup:.2365882365},
+Temperature:{'°C':1,'°F':1}};
+const opts=(el,a)=>el.replaceChildren(...a.map(x=>new Option(x)));
+function setKind(){const k=Object.keys(U[kind.value]);opts($('from'),k);opts($('to'),k);$('to').selectedIndex=1;calc()}
+function calc(){const v=parseFloat($('val').value)||0,f=$('from').value,t=$('to').value;let r;
+if(kind.value==='Temperature'){const c=f==='°F'?(v-32)*5/9:v;r=t==='°F'?c*9/5+32:c}else r=v*U[kind.value][f]/U[kind.value][t];
+$('out').textContent=+r.toPrecision(7)+' '+t}
+const kind=$('kind');opts(kind,Object.keys(U));kind.onchange=setKind;$('val').oninput=$('from').onchange=$('to').onchange=calc;setKind();
+
+let db,key=null,meta,cur=null,items=[],idx=0,urls=[],bigUrl=null,bigBlob=null,away=0,picking=false,session=0;
+const open=new Promise((ok,no)=>{const r=indexedDB.open('conv',1);
+r.onupgradeneeded=()=>{const d=r.result;d.createObjectStore('meta');d.createObjectStore('cols',{keyPath:'id'});d.createObjectStore('imgs',{keyPath:'id'}).createIndex('col','col')};
+r.onsuccess=()=>{db=r.result;ok()};r.onerror=()=>no(r.error)});
+const req=(store,mode,fn)=>new Promise((ok,no)=>{const t=db.transaction(store,mode),r=fn(t.objectStore(store));t.oncomplete=()=>ok(r&&r.result);t.onerror=t.onabort=()=>no(t.error)});
+
+const enc=async(buf,k=key)=>{const iv=crypto.getRandomValues(new Uint8Array(12));return{iv,data:await crypto.subtle.encrypt({name:'AES-GCM',iv},k,buf)}};
+const dec=(o,k=key)=>crypto.subtle.decrypt({name:'AES-GCM',iv:o.iv},k,o.data);
+const text=s=>new TextEncoder().encode(s);
+async function derive(pass,salt){const base=await crypto.subtle.importKey('raw',text(pass),'PBKDF2',false,['deriveKey']);
+return crypto.subtle.deriveKey({name:'PBKDF2',salt,iterations:600000,hash:'SHA-256'},base,{name:'AES-GCM',length:256},false,['encrypt','decrypt'])}
+
+function show(id){for(const s of ['conv','lock','home','col'])$(s).hidden=s!==id;window.scrollTo(0,0)}
+function clearUrls(){urls.forEach(URL.revokeObjectURL);urls=[];$('grid').replaceChildren()}
+function closeViewer(){$('viewer').hidden=true;$('big').removeAttribute('src');if(bigUrl)URL.revokeObjectURL(bigUrl);bigUrl=bigBlob=null}
+function lock(){session++;key=null;cur=null;items=[];closeViewer();clearUrls();$('list').replaceChildren();$('colName').textContent='';$('pass').value=$('pass2').value='';show('conv')}
+
+let timer;
+const stop=()=>clearTimeout(timer);
+$('title').onpointerdown=()=>{timer=setTimeout(async()=>{await open;meta=await req('meta','readonly',s=>s.get('m'));
+$('lockTitle').textContent=meta?'Enter passcode':'Create passcode';$('pass2').hidden=!!meta;show('lock')},1800)};
+$('title').onpointerup=$('title').onpointerleave=$('title').onpointercancel=stop;
+$('title').oncontextmenu=e=>e.preventDefault();
+
+$('go').onclick=async()=>{const p=$('pass').value;$('go').disabled=true;
+try{if(!meta){if(p.length<6)return alert('Use at least 6 characters.');if(p!==$('pass2').value)return alert('Passcodes do not match.');
+const salt=crypto.getRandomValues(new Uint8Array(16)),k=await derive(p,salt);meta={salt,check:await enc(text('ok'),k)};
+await req('meta','readwrite',s=>s.put(meta,'m'));key=k;navigator.storage?.persist?.()}
+else{const k=await derive(p,meta.salt);try{await dec(meta.check,k)}catch{return alert('Incorrect passcode.')}key=k}
+$('pass').value=$('pass2').value='';await home()}finally{$('go').disabled=false}};
+$('cancel').onclick=lock;$('lockNow').onclick=lock;
+
+async function home(){const s=session,cols=await req('cols','readonly',x=>x.getAll()),buttons=[];
+for(const c of cols){const name=new TextDecoder().decode(await dec(c.name)),b=document.createElement('button');b.textContent=name;b.onclick=()=>openCol(c,name);buttons.push(b)}
+if(s!==session)return;clearUrls();$('list').replaceChildren(...buttons);show('home')}
+$('newCol').onclick=async()=>{const n=prompt('Collection name')?.trim();if(!n||!key)return;
+const c={id:crypto.randomUUID(),name:await enc(text(n))};await req('cols','readwrite',s=>s.put(c));home()};
+
+async function openCol(c,name){cur=c;$('colName').textContent=name;show('col');await grid()}
+async function grid(){const s=session,c=cur.id;clearUrls();items=await req('imgs','readonly',x=>x.index('col').getAll(c));items.sort((a,b)=>a.at-b.at);
+for(const [i,it] of items.entries()){const buf=await dec(it.thumb);if(s!==session||cur?.id!==c)return;
+const img=new Image();img.src=URL.createObjectURL(new Blob([buf],{type:'image/jpeg'}));urls.push(img.src);img.onclick=()=>view(i);$('grid').append(img)}}
+$('back').onclick=()=>{cur=null;home()};
+$('rename').onclick=async()=>{const n=prompt('New name',$('colName').textContent)?.trim();if(!n||!key)return;
+cur.name=await enc(text(n));await req('cols','readwrite',s=>s.put(cur));$('colName').textContent=n};
+$('delCol').onclick=async()=>{if(!confirm('Delete this collection and all its images?'))return;
+for(const it of await req('imgs','readonly',x=>x.index('col').getAll(cur.id)))await req('imgs','readwrite',s=>s.delete(it.id));
+await req('cols','readwrite',s=>s.delete(cur.id));cur=null;home()};
+
+async function thumb(file){const u=URL.createObjectURL(file);try{const im=new Image();im.src=u;await im.decode();
+const c=document.createElement('canvas'),n=Math.min(im.width,im.height);c.width=c.height=300;
+c.getContext('2d').drawImage(im,(im.width-n)/2,(im.height-n)/2,n,n,0,0,300,300);
+const b=await new Promise(r=>c.toBlob(r,'image/jpeg',.8));return b.arrayBuffer()}finally{URL.revokeObjectURL(u)}}
+$('add').onclick=()=>{picking=true;$('file').click()};
+$('file').oncancel=()=>picking=false;
+$('file').onchange=async e=>{picking=false;const files=[...e.target.files],k=key,c=cur?.id;e.target.value='';if(!k||!c)return;
+let failed=0;$('add').disabled=true;$('add').textContent='Adding…';
+for(const f of files){try{const rec={id:crypto.randomUUID(),col:c,at:Date.now(),type:f.type,full:await enc(await f.arrayBuffer(),k),thumb:await enc(await thumb(f),k)};
+await req('imgs','readwrite',s=>s.put(rec))}catch{failed++}}
+$('add').disabled=false;$('add').textContent='+ Add images';if(failed)alert(failed+' image(s) could not be added.');if(key&&cur?.id===c)grid()};
+
+async function view(i){const s=session;idx=(i+items.length)%items.length;const it=items[idx],buf=await dec(it.full);if(s!==session)return;
+closeViewer();bigBlob=new Blob([buf],{type:it.type});bigUrl=URL.createObjectURL(bigBlob);$('big').src=bigUrl;$('viewer').hidden=false}
+$('prev').onclick=()=>view(idx-1);$('next').onclick=()=>view(idx+1);$('close').onclick=closeViewer;
+let x0=0;$('big').ontouchstart=e=>x0=e.touches[0].clientX;
+$('big').ontouchend=e=>{const d=e.changedTouches[0].clientX-x0;if(Math.abs(d)>50)view(idx+(d<0?1:-1))};
+$('del').onclick=async()=>{if(!confirm('Delete this image?'))return;await req('imgs','readwrite',s=>s.delete(items[idx].id));closeViewer();grid()};
+$('save').onclick=async()=>{const f=new File([bigBlob],'image.'+(bigBlob.type.split('/')[1]||'jpg'),{type:bigBlob.type});
+if(navigator.canShare?.({files:[f]})){picking=true;try{await navigator.share({files:[f]})}catch{}picking=false}
+else{const a=document.createElement('a');a.href=bigUrl;a.download=f.name;a.click()}};
+
+document.addEventListener('visibilitychange',()=>{if(document.hidden){away=Date.now();stop();if(!picking)lock()}
+else if(picking&&Date.now()-away>60000){picking=false;lock()}});
+if('serviceWorker' in navigator)navigator.serviceWorker.register('sw.js');
+</script>
+</body>
+</html>
