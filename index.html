@@ -83,7 +83,7 @@ const req=(store,mode,fn)=>new Promise((ok,no)=>{const t=db.transaction(store,mo
 const enc=async(buf,k=key)=>{const iv=crypto.getRandomValues(new Uint8Array(12));return{iv,data:await crypto.subtle.encrypt({name:'AES-GCM',iv},k,buf)}};
 const dec=(o,k=key)=>crypto.subtle.decrypt({name:'AES-GCM',iv:o.iv},k,o.data);
 const text=s=>new TextEncoder().encode(s);
-const CH=4*1024*1024,MAXV=250*1024*1024,EXT={'video/quicktime':'mov','video/mp4':'mp4','video/webm':'webm','image/jpeg':'jpg'};let vseq=0;
+const CH=4*1024*1024,MAXV=300*1024*1024,EXT={'video/quicktime':'mov','video/mp4':'mp4','video/webm':'webm','image/jpeg':'jpg'};let vseq=0;
 async function encFile(f,k){const out=[];for(let o=0;o<f.size;o+=CH)out.push(await enc(await f.slice(o,o+CH).arrayBuffer(),k));return out}
 async function decChunks(a){const p=[];for(const c of a)p.push(await dec(c));return p}
 async function derive(pass,salt){const base=await crypto.subtle.importKey('raw',text(pass),'PBKDF2',false,['deriveKey']);
@@ -140,12 +140,12 @@ const b=await new Promise(r=>c.toBlob(r,'image/jpeg',.8));return b.arrayBuffer()
 $('add').onclick=()=>{picking=true;$('file').click()};
 $('file').oncancel=()=>picking=false;
 $('file').onchange=async e=>{picking=false;const files=[...e.target.files],k=key,c=cur?.id;e.target.value='';if(!k||!c)return;
-let failed=0,tooBig=0;$('add').disabled=true;$('add').textContent='Adding…';
-for(const f of files){try{const vid=f.type.startsWith('video/');if(vid&&f.size>MAXV){failed++;tooBig++;continue}
+let failed=0,tooBig=[];$('add').disabled=true;$('add').textContent='Adding…';
+for(const f of files){try{const vid=f.type.startsWith('video/');if(vid&&f.size>MAXV){failed++;tooBig.push(f.name+' ('+Math.round(f.size/1048576)+' MB)');continue}
 const rec={id:crypto.randomUUID(),col:c,at:Date.now(),type:f.type,kind:vid?'v':'i',thumb:await enc(await(vid?vthumb(f):thumb(f)),k)};
 if(vid)rec.chunks=await encFile(f,k);else rec.full=await enc(await f.arrayBuffer(),k);
 await req('imgs','readwrite',s=>s.put(rec))}catch{failed++}}
-$('add').disabled=false;$('add').textContent='+ Add photos or videos';if(failed)alert(failed+' item(s) could not be added.'+(tooBig?' Videos over 250 MB are not supported.':''));if(key&&cur?.id===c)grid()};
+$('add').disabled=false;$('add').textContent='+ Add photos or videos';if(failed)alert(failed+' item(s) could not be added.'+(tooBig.length?' Too large (limit 300 MB): '+tooBig.join(', '):''));if(key&&cur?.id===c)grid()};
 
 async function view(i){const s=session,n=++vseq;idx=(i+items.length)%items.length;const it=items[idx],vid=it.kind==='v';
 const buf=vid?await decChunks(it.chunks):await dec(it.full);if(s!==session||n!==vseq)return;
