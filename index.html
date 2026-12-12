@@ -18,7 +18,7 @@ input,select,button{font:inherit;width:100%;padding:12px;margin:0 0 10px;border-
 #grid{display:grid;grid-template-columns:repeat(3,1fr);gap:4px}
 #grid img{width:100%;aspect-ratio:1;object-fit:cover}
 #viewer{position:fixed;inset:0;background:#000;color:#fff;display:flex;flex-direction:column;padding:env(safe-area-inset-top) 8px env(safe-area-inset-bottom)}
-#big{flex:1;min-height:0;width:100%;object-fit:contain}
+#big,#bigv{flex:1;min-height:0;width:100%;object-fit:contain;background:#000}
 [hidden]{display:none!important}
 </style>
 </head>
@@ -49,13 +49,13 @@ input,select,button{font:inherit;width:100%;padding:12px;margin:0 0 10px;border-
 <section id="col" hidden>
 <h1 id="colName"></h1>
 <div class="row"><button id="back">Back</button><button id="rename">Rename</button><button id="delCol">Delete</button></div>
-<button id="add">+ Add images</button>
-<input id="file" type="file" accept="image/*" multiple hidden>
+<button id="add">+ Add photos or videos</button>
+<input id="file" type="file" accept="image/*,video/*" multiple hidden>
 <div id="grid"></div>
 </section>
 
 <div id="viewer" hidden>
-<img id="big" alt="">
+<img id="big" alt=""><video id="bigv" controls playsinline hidden></video>
 <div class="row"><button id="prev">‹</button><button id="close">Close</button><button id="next">›</button></div>
 <div class="row"><button id="save">Save copy</button><button id="del">Delete</button></div>
 </div>
@@ -83,12 +83,15 @@ const req=(store,mode,fn)=>new Promise((ok,no)=>{const t=db.transaction(store,mo
 const enc=async(buf,k=key)=>{const iv=crypto.getRandomValues(new Uint8Array(12));return{iv,data:await crypto.subtle.encrypt({name:'AES-GCM',iv},k,buf)}};
 const dec=(o,k=key)=>crypto.subtle.decrypt({name:'AES-GCM',iv:o.iv},k,o.data);
 const text=s=>new TextEncoder().encode(s);
+const CH=4*1024*1024,MAXV=250*1024*1024,EXT={'video/quicktime':'mov','video/mp4':'mp4','video/webm':'webm','image/jpeg':'jpg'};let vseq=0;
+async function encFile(f,k){const out=[];for(let o=0;o<f.size;o+=CH)out.push(await enc(await f.slice(o,o+CH).arrayBuffer(),k));return out}
+async function decChunks(a){const p=[];for(const c of a)p.push(await dec(c));return p}
 async function derive(pass,salt){const base=await crypto.subtle.importKey('raw',text(pass),'PBKDF2',false,['deriveKey']);
 return crypto.subtle.deriveKey({name:'PBKDF2',salt,iterations:600000,hash:'SHA-256'},base,{name:'AES-GCM',length:256},false,['encrypt','decrypt'])}
 
 function show(id){for(const s of ['conv','lock','home','col'])$(s).hidden=s!==id;window.scrollTo(0,0)}
 function clearUrls(){urls.forEach(URL.revokeObjectURL);urls=[];$('grid').replaceChildren()}
-function closeViewer(){$('viewer').hidden=true;$('big').removeAttribute('src');if(bigUrl)URL.revokeObjectURL(bigUrl);bigUrl=bigBlob=null}
+function closeViewer(){const v=$('bigv');v.pause();v.removeAttribute('src');v.load();v.hidden=true;$('viewer').hidden=true;$('big').removeAttribute('src');if(bigUrl)URL.revokeObjectURL(bigUrl);bigUrl=bigBlob=null}
 function lock(){session++;key=null;cur=null;items=[];closeViewer();clearUrls();$('list').replaceChildren();$('colName').textContent='';$('pass').value=$('pass2').value='';show('conv')}
 
 let timer;
@@ -123,6 +126,13 @@ $('delCol').onclick=async()=>{if(!confirm('Delete this collection and all its im
 for(const it of await req('imgs','readonly',x=>x.index('col').getAll(cur.id)))await req('imgs','readwrite',s=>s.delete(it.id));
 await req('cols','readwrite',s=>s.delete(cur.id));cur=null;home()};
 
+async function vthumb(file){const u=URL.createObjectURL(file),c=document.createElement('canvas');c.width=c.height=300;const x=c.getContext('2d');x.fillStyle='#222';x.fillRect(0,0,300,300);
+try{const v=document.createElement('video');v.muted=true;v.playsInline=true;v.preload='auto';v.src=u;
+await new Promise((ok,no)=>{v.onloadeddata=ok;v.onerror=()=>no();setTimeout(no,5000)});
+await new Promise(ok=>{v.onseeked=ok;v.currentTime=Math.min(.5,(v.duration||1)/2);setTimeout(ok,3000)});
+const n=Math.min(v.videoWidth,v.videoHeight);if(n)x.drawImage(v,(v.videoWidth-n)/2,(v.videoHeight-n)/2,n,n,0,0,300,300)}catch{}finally{URL.revokeObjectURL(u)}
+x.fillStyle='rgba(0,0,0,.5)';x.beginPath();x.arc(150,150,44,0,7);x.fill();x.fillStyle='#fff';x.beginPath();x.moveTo(136,126);x.lineTo(136,174);x.lineTo(176,150);x.closePath();x.fill();
+const b=await new Promise(r=>c.toBlob(r,'image/jpeg',.8));return b.arrayBuffer()}
 async function thumb(file){const u=URL.createObjectURL(file);try{const im=new Image();im.src=u;await im.decode();
 const c=document.createElement('canvas'),n=Math.min(im.width,im.height);c.width=c.height=300;
 c.getContext('2d').drawImage(im,(im.width-n)/2,(im.height-n)/2,n,n,0,0,300,300);
@@ -130,18 +140,22 @@ const b=await new Promise(r=>c.toBlob(r,'image/jpeg',.8));return b.arrayBuffer()
 $('add').onclick=()=>{picking=true;$('file').click()};
 $('file').oncancel=()=>picking=false;
 $('file').onchange=async e=>{picking=false;const files=[...e.target.files],k=key,c=cur?.id;e.target.value='';if(!k||!c)return;
-let failed=0;$('add').disabled=true;$('add').textContent='Adding…';
-for(const f of files){try{const rec={id:crypto.randomUUID(),col:c,at:Date.now(),type:f.type,full:await enc(await f.arrayBuffer(),k),thumb:await enc(await thumb(f),k)};
+let failed=0,tooBig=0;$('add').disabled=true;$('add').textContent='Adding…';
+for(const f of files){try{const vid=f.type.startsWith('video/');if(vid&&f.size>MAXV){failed++;tooBig++;continue}
+const rec={id:crypto.randomUUID(),col:c,at:Date.now(),type:f.type,kind:vid?'v':'i',thumb:await enc(await(vid?vthumb(f):thumb(f)),k)};
+if(vid)rec.chunks=await encFile(f,k);else rec.full=await enc(await f.arrayBuffer(),k);
 await req('imgs','readwrite',s=>s.put(rec))}catch{failed++}}
-$('add').disabled=false;$('add').textContent='+ Add images';if(failed)alert(failed+' image(s) could not be added.');if(key&&cur?.id===c)grid()};
+$('add').disabled=false;$('add').textContent='+ Add photos or videos';if(failed)alert(failed+' item(s) could not be added.'+(tooBig?' Videos over 250 MB are not supported.':''));if(key&&cur?.id===c)grid()};
 
-async function view(i){const s=session;idx=(i+items.length)%items.length;const it=items[idx],buf=await dec(it.full);if(s!==session)return;
-closeViewer();bigBlob=new Blob([buf],{type:it.type});bigUrl=URL.createObjectURL(bigBlob);$('big').src=bigUrl;$('viewer').hidden=false}
+async function view(i){const s=session,n=++vseq;idx=(i+items.length)%items.length;const it=items[idx],vid=it.kind==='v';
+const buf=vid?await decChunks(it.chunks):await dec(it.full);if(s!==session||n!==vseq)return;
+closeViewer();bigBlob=new Blob(vid?buf:[buf],{type:it.type});bigUrl=URL.createObjectURL(bigBlob);
+const v=$('bigv'),m=$('big');v.hidden=!vid;m.hidden=vid;if(vid)v.src=bigUrl;else m.src=bigUrl;$('viewer').hidden=false}
 $('prev').onclick=()=>view(idx-1);$('next').onclick=()=>view(idx+1);$('close').onclick=closeViewer;
 let x0=0;$('big').ontouchstart=e=>x0=e.touches[0].clientX;
 $('big').ontouchend=e=>{const d=e.changedTouches[0].clientX-x0;if(Math.abs(d)>50)view(idx+(d<0?1:-1))};
 $('del').onclick=async()=>{if(!confirm('Delete this image?'))return;await req('imgs','readwrite',s=>s.delete(items[idx].id));closeViewer();grid()};
-$('save').onclick=async()=>{const f=new File([bigBlob],'image.'+(bigBlob.type.split('/')[1]||'jpg'),{type:bigBlob.type});
+$('save').onclick=async()=>{const f=new File([bigBlob],'media.'+(EXT[bigBlob.type]||bigBlob.type.split('/')[1]||'bin'),{type:bigBlob.type});
 if(navigator.canShare?.({files:[f]})){picking=true;try{await navigator.share({files:[f]})}catch{}picking=false}
 else{const a=document.createElement('a');a.href=bigUrl;a.download=f.name;a.click()}};
 
