@@ -19,13 +19,14 @@ input,select,button{font:inherit;width:100%;padding:12px;margin:0 0 10px;border-
 #grid img{width:100%;aspect-ratio:1;object-fit:cover}
 #viewer{position:fixed;inset:0;background:#000;color:#fff;display:flex;flex-direction:column;padding:env(safe-area-inset-top) 8px env(safe-area-inset-bottom)}
 #big,#bigv{flex:1;min-height:0;width:100%;object-fit:contain;background:#000}
-#hide{position:fixed;top:calc(env(safe-area-inset-top) + 8px);right:10px;width:auto;margin:0;padding:6px 14px;z-index:20;font-size:15px;opacity:.9}
+#hide{position:sticky;top:calc(env(safe-area-inset-top) + 6px);z-index:20;display:block;width:auto;margin:0 0 12px auto;padding:8px 18px;font-size:16px;background:Canvas;color:CanvasText}
 #more{margin-top:14px}
 small{display:block;opacity:.7;margin:-2px 0 12px;font-size:13px}
 [hidden]{display:none!important}
 </style>
 </head>
 <body>
+<button id="hide" hidden>Hide</button>
 <section id="conv">
 <h1 id="title">Converter</h1>
 <select id="kind"></select>
@@ -51,6 +52,7 @@ small{display:block;opacity:.7;margin:-2px 0 12px;font-size:13px}
 <div id="more">
 <button id="bk">Back up everything</button>
 <small>The backup file is encrypted and useless without your passcode.</small>
+<small id="bkmsg"></small>
 <button id="decoy">Set decoy passcode</button>
 <button id="nodecoy" hidden>Remove decoy</button>
 </div>
@@ -65,12 +67,10 @@ small{display:block;opacity:.7;margin:-2px 0 12px;font-size:13px}
 <div id="grid"></div>
 </section>
 
-<button id="hide" hidden>Hide</button>
-
 <div id="viewer" hidden>
 <img id="big" alt=""><video id="bigv" controls playsinline hidden></video>
 <div class="row"><button id="prev">‹</button><button id="close">Close</button><button id="next">›</button></div>
-<div class="row"><button id="save">Save copy</button><button id="del">Delete</button></div>
+<div class="row"><button id="save">Save copy</button><button id="del">Delete</button><button id="hide2">Hide</button></div>
 </div>
 
 <script>
@@ -113,7 +113,7 @@ function show(id){for(const s of ['conv','lock','home','col'])$(s).hidden=s!==id
 function clearUrls(){urls.forEach(URL.revokeObjectURL);urls=[];$('grid').replaceChildren()}
 function closeViewer(){const v=$('bigv');v.pause();v.removeAttribute('src');v.load();v.hidden=true;$('viewer').hidden=true;$('big').removeAttribute('src');if(bigUrl)URL.revokeObjectURL(bigUrl);bigUrl=bigBlob=null}
 function lock(){session++;key=null;vault='r';cur=null;items=[];ready=null;closeViewer();clearUrls();$('list').replaceChildren();$('colName').textContent='';$('pass').value=$('pass2').value='';$('bk').disabled=false;$('bk').textContent='Back up everything';show('conv')}
-$('hide').onclick=lock;
+$('hide').onclick=lock;$('hide2').onclick=lock;
 document.addEventListener('touchstart',e=>{if(e.touches.length>=3&&key)lock()},{passive:true});
 
 let timer;
@@ -203,8 +203,16 @@ let x0=0;$('big').ontouchstart=e=>x0=e.touches[0].clientX;
 $('big').ontouchend=e=>{const d=e.changedTouches[0].clientX-x0;if(Math.abs(d)>50)view(idx+(d<0?1:-1))};
 $('del').onclick=async()=>{if(!confirm('Delete this image?'))return;await rmItem(items[idx]);closeViewer();grid()};
 function dl(f){const u=URL.createObjectURL(f),a=document.createElement('a');a.href=u;a.download=f.name;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(u),60000)}
-async function shareFile(f){picking=true;try{if(navigator.canShare?.({files:[f]}))await navigator.share({files:[f]});else dl(f)}catch(e){if(e.name!=='AbortError')dl(f)}finally{picking=false}}
-$('save').onclick=()=>shareFile(new File([bigBlob],'media.'+(EXT[bigBlob.type]||bigBlob.type.split('/')[1]||'bin'),{type:bigBlob.type}));
+async function shareFile(f){picking=true;let why='';
+try{if(!navigator.share)why='no share support';
+else{const alts=[[f.name,f.type],[f.name.replace(/\.\w+$/,'.zip'),'application/zip'],[f.name.replace(/\.\w+$/,'.txt'),'text/plain']];
+for(const [n,t] of alts){const g=n===f.name?f:new File([f],n,{type:t});
+if(navigator.canShare&&!navigator.canShare({files:[g]})){why+=t+' not shareable; ';continue}
+await navigator.share({files:[g]});return{ok:true,msg:'Shared.'}}}}
+catch(e){if(e.name==='AbortError')return{ok:false,msg:'Cancelled. Tap again to retry.'};why+=e.name+': '+e.message}
+finally{picking=false}
+dl(f);return{ok:false,msg:'Share sheet unavailable ('+why+'). Tried a download instead. Tap again to retry.'}}
+$('save').onclick=async()=>{const r=await shareFile(new File([bigBlob],'media.'+(EXT[bigBlob.type]||bigBlob.type.split('/')[1]||'bin'),{type:bigBlob.type}));if(!r.ok&&!/Cancelled/.test(r.msg))alert(r.msg)};
 
 async function buildBackup(){
 let parts=[],off=0,out=new Blob([text('CVB1')]);
@@ -222,8 +230,8 @@ H.imgs.push(d);flush()}
 const hb=text(JSON.stringify(H)),ft=new DataView(new ArrayBuffer(8));ft.setUint32(0,hb.length);ft.setUint32(4,0x454e4421);
 return new File([out,hb,ft.buffer],'converter-'+new Date().toISOString().slice(0,10).replace(/-/g,'')+'.dat',{type:'application/octet-stream'})}
 $('bk').onclick=async()=>{
-if(ready){const f=ready;await shareFile(f);ready=null;$('bk').textContent='Back up everything';return}
-const s=session;$('bk').disabled=true;$('bk').textContent='Preparing…';
+if(ready){const r=await shareFile(ready);$('bkmsg').textContent=r.msg;if(r.ok){ready=null;$('bk').textContent='Back up everything'}return}
+const s=session;$('bkmsg').textContent='';$('bk').disabled=true;$('bk').textContent='Preparing…';
 try{const f=await buildBackup();if(s!==session)return;ready=f;$('bk').textContent='Save backup file'}
 catch{if(s===session){alert('Backup failed.');$('bk').textContent='Back up everything'}}
 finally{if(s===session)$('bk').disabled=false}};
