@@ -22,6 +22,7 @@ input,select,button{font:inherit;width:100%;padding:12px;margin:0 0 10px;border-
 #hide{position:sticky;top:calc(env(safe-area-inset-top) + 6px);z-index:20;display:block;width:auto;margin:0 0 12px auto;padding:8px 18px;font-size:16px;background:Canvas;color:CanvasText}
 #more{margin-top:14px}
 small{display:block;opacity:.7;margin:-2px 0 12px;font-size:13px}
+#bkdl{display:block;text-align:center;padding:12px;margin:0 0 10px;border-radius:10px;border:1px solid #8886;background:#8881;color:inherit;text-decoration:none}
 [hidden]{display:none!important}
 </style>
 </head>
@@ -53,6 +54,7 @@ small{display:block;opacity:.7;margin:-2px 0 12px;font-size:13px}
 <button id="bk">Back up everything</button>
 <small>The backup file is encrypted and useless without your passcode.</small>
 <small id="bkmsg"></small>
+<a id="bkdl" hidden></a>
 <button id="decoy">Set decoy passcode</button>
 <button id="nodecoy" hidden>Remove decoy</button>
 </div>
@@ -112,7 +114,7 @@ return crypto.subtle.deriveKey({name:'PBKDF2',salt,iterations:600000,hash:'SHA-2
 function show(id){for(const s of ['conv','lock','home','col'])$(s).hidden=s!==id;$('hide').hidden=!(id==='home'||id==='col');window.scrollTo(0,0)}
 function clearUrls(){urls.forEach(URL.revokeObjectURL);urls=[];$('grid').replaceChildren()}
 function closeViewer(){const v=$('bigv');v.pause();v.removeAttribute('src');v.load();v.hidden=true;$('viewer').hidden=true;$('big').removeAttribute('src');if(bigUrl)URL.revokeObjectURL(bigUrl);bigUrl=bigBlob=null}
-function lock(){session++;key=null;vault='r';cur=null;items=[];ready=null;closeViewer();clearUrls();$('list').replaceChildren();$('colName').textContent='';$('pass').value=$('pass2').value='';$('bk').disabled=false;$('bk').textContent='Back up everything';show('conv')}
+function lock(){hideLink();altI=0;session++;key=null;vault='r';cur=null;items=[];ready=null;closeViewer();clearUrls();$('list').replaceChildren();$('colName').textContent='';$('pass').value=$('pass2').value='';$('bk').disabled=false;$('bk').textContent='Back up everything';show('conv')}
 $('hide').onclick=lock;$('hide2').onclick=lock;
 document.addEventListener('touchstart',e=>{if(e.touches.length>=3&&key)lock()},{passive:true});
 
@@ -203,15 +205,21 @@ let x0=0;$('big').ontouchstart=e=>x0=e.touches[0].clientX;
 $('big').ontouchend=e=>{const d=e.changedTouches[0].clientX-x0;if(Math.abs(d)>50)view(idx+(d<0?1:-1))};
 $('del').onclick=async()=>{if(!confirm('Delete this image?'))return;await rmItem(items[idx]);closeViewer();grid()};
 function dl(f){const u=URL.createObjectURL(f),a=document.createElement('a');a.href=u;a.download=f.name;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(u),60000)}
+let altI=0,dlUrl=null;
+function showLink(f){if(dlUrl)URL.revokeObjectURL(dlUrl);dlUrl=URL.createObjectURL(f);const l=$('bkdl');l.href=dlUrl;l.download=f.name;l.textContent='Download backup file';l.hidden=false}
+function hideLink(){if(dlUrl)URL.revokeObjectURL(dlUrl);dlUrl=null;$('bkdl').hidden=true}
 async function shareFile(f){picking=true;let why='';
 try{if(!navigator.share)why='no share support';
 else{const alts=[[f.name,f.type],[f.name.replace(/\.\w+$/,'.zip'),'application/zip'],[f.name.replace(/\.\w+$/,'.txt'),'text/plain']];
-for(const [n,t] of alts){const g=n===f.name?f:new File([f],n,{type:t});
-if(navigator.canShare&&!navigator.canShare({files:[g]})){why+=t+' not shareable; ';continue}
-await navigator.share({files:[g]});return{ok:true,msg:'Shared.'}}}}
-catch(e){if(e.name==='AbortError')return{ok:false,msg:'Cancelled. Tap again to retry.'};why+=e.name+': '+e.message}
+while(altI<alts.length){const [n,t]=alts[altI],g=n===f.name?f:new File([f],n,{type:t});
+if(navigator.canShare&&!navigator.canShare({files:[g]})){why+=t+' not shareable; ';altI++;continue}
+const t0=Date.now();
+try{await navigator.share({files:[g]});altI=0;return{ok:true,msg:'Shared.'}}
+catch(e){const dt=Date.now()-t0;if(e.name==='AbortError'&&dt>1200)return{ok:false,msg:'Cancelled. Tap again to retry.'};
+altI++;return{ok:false,msg:'That way did not work ('+t+', '+e.name+', '+dt+' ms). Tap again to try another way, or use the download link.'}}}}}
+catch(e){why+=e.name+': '+e.message}
 finally{picking=false}
-dl(f);return{ok:false,msg:'Share sheet unavailable ('+why+'). Tried a download instead. Tap again to retry.'}}
+altI=0;dl(f);return{ok:false,msg:'Share sheet unavailable ('+(why||'all ways failed')+'). Use the download link.'}}
 $('save').onclick=async()=>{const r=await shareFile(new File([bigBlob],'media.'+(EXT[bigBlob.type]||bigBlob.type.split('/')[1]||'bin'),{type:bigBlob.type}));if(!r.ok&&!/Cancelled/.test(r.msg))alert(r.msg)};
 
 async function buildBackup(){
@@ -230,7 +238,7 @@ H.imgs.push(d);flush()}
 const hb=text(JSON.stringify(H)),ft=new DataView(new ArrayBuffer(8));ft.setUint32(0,hb.length);ft.setUint32(4,0x454e4421);
 return new File([out,hb,ft.buffer],'converter-'+new Date().toISOString().slice(0,10).replace(/-/g,'')+'.dat',{type:'application/octet-stream'})}
 $('bk').onclick=async()=>{
-if(ready){const r=await shareFile(ready);$('bkmsg').textContent=r.msg;if(r.ok){ready=null;$('bk').textContent='Back up everything'}return}
+if(ready){const r=await shareFile(ready);$('bkmsg').textContent=r.msg;if(r.ok){ready=null;hideLink();$('bk').textContent='Back up everything'}else if(!/Cancelled/.test(r.msg))showLink(ready);return}
 const s=session;$('bkmsg').textContent='';$('bk').disabled=true;$('bk').textContent='Preparing…';
 try{const f=await buildBackup();if(s!==session)return;ready=f;$('bk').textContent='Save backup file'}
 catch{if(s===session){alert('Backup failed.');$('bk').textContent='Back up everything'}}
