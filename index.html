@@ -19,6 +19,9 @@ input,select,button{font:inherit;width:100%;padding:12px;margin:0 0 10px;border-
 #grid img{width:100%;aspect-ratio:1;object-fit:cover}
 #viewer{position:fixed;inset:0;background:#000;color:#fff;display:flex;flex-direction:column;padding:env(safe-area-inset-top) 8px env(safe-area-inset-bottom)}
 #big,#bigv{flex:1;min-height:0;width:100%;object-fit:contain;background:#000}
+#hide{position:fixed;top:calc(env(safe-area-inset-top) + 8px);right:10px;width:auto;margin:0;padding:6px 14px;z-index:20;font-size:15px;opacity:.9}
+#more{margin-top:14px}
+small{display:block;opacity:.7;margin:-2px 0 12px;font-size:13px}
 [hidden]{display:none!important}
 </style>
 </head>
@@ -36,13 +39,21 @@ input,select,button{font:inherit;width:100%;padding:12px;margin:0 0 10px;border-
 <input id="pass" type="password" placeholder="Passcode" autocomplete="off">
 <input id="pass2" type="password" placeholder="Repeat passcode" autocomplete="off">
 <button id="go">Continue</button>
+<button id="restore">Restore from backup</button>
 <button id="cancel">Back</button>
+<input id="rfile" type="file" hidden>
 </section>
 
 <section id="home" hidden>
 <h1>Collections</h1>
 <div id="list"></div>
 <button id="newCol">+ New collection</button>
+<div id="more">
+<button id="bk">Back up everything</button>
+<small>The backup file is encrypted and useless without your passcode.</small>
+<button id="decoy">Set decoy passcode</button>
+<button id="nodecoy" hidden>Remove decoy</button>
+</div>
 <button id="lockNow">Lock</button>
 </section>
 
@@ -53,6 +64,8 @@ input,select,button{font:inherit;width:100%;padding:12px;margin:0 0 10px;border-
 <input id="file" type="file" accept="image/*,video/*" multiple hidden>
 <div id="grid"></div>
 </section>
+
+<button id="hide" hidden>Hide</button>
 
 <div id="viewer" hidden>
 <img id="big" alt=""><video id="bigv" controls playsinline hidden></video>
@@ -74,56 +87,87 @@ if(kind.value==='Temperature'){const c=f==='°F'?(v-32)*5/9:v;r=t==='°F'?c*9/5+
 $('out').textContent=+r.toPrecision(7)+' '+t}
 const kind=$('kind');opts(kind,Object.keys(U));kind.onchange=setKind;$('val').oninput=$('from').onchange=$('to').onchange=calc;setKind();
 
-let db,key=null,meta,cur=null,items=[],idx=0,urls=[],bigUrl=null,bigBlob=null,away=0,picking=false,session=0;
-const open=new Promise((ok,no)=>{const r=indexedDB.open('conv',1);
-r.onupgradeneeded=()=>{const d=r.result;d.createObjectStore('meta');d.createObjectStore('cols',{keyPath:'id'});d.createObjectStore('imgs',{keyPath:'id'}).createIndex('col','col')};
-r.onsuccess=()=>{db=r.result;ok()};r.onerror=()=>no(r.error)});
+let db,key=null,vault='r',mode='enter',meta=null,meta2=null,cur=null,items=[],idx=0,urls=[],bigUrl=null,bigBlob=null,away=0,picking=false,session=0,vseq=0,ready=null;
+const open=new Promise((ok,no)=>{const r=indexedDB.open('conv',2);
+r.onupgradeneeded=e=>{const d=r.result,t=r.transaction;
+if(e.oldVersion<1){d.createObjectStore('meta');d.createObjectStore('cols',{keyPath:'id'});d.createObjectStore('imgs',{keyPath:'id'}).createIndex('col','col')}
+if(e.oldVersion<2){d.createObjectStore('blobs',{keyPath:'id'});
+const imgs=t.objectStore('imgs'),blobs=t.objectStore('blobs');
+imgs.openCursor().onsuccess=ev=>{const c=ev.target.result;if(!c)return;const v=c.value;
+if(v.chunks){v.chunks.forEach((x,i)=>blobs.put({id:v.id+'#'+i,c:x}));v.nch=v.chunks.length;v.kind='v';delete v.chunks;c.update(v)}
+else if(v.full){blobs.put({id:v.id,full:v.full});if(!v.kind)v.kind='i';delete v.full;c.update(v)}
+c.continue()}}};
+r.onsuccess=()=>{db=r.result;db.onversionchange=()=>{db.close();location.reload()};ok()};r.onerror=()=>no(r.error)});
 const req=(store,mode,fn)=>new Promise((ok,no)=>{const t=db.transaction(store,mode),r=fn(t.objectStore(store));t.oncomplete=()=>ok(r&&r.result);t.onerror=t.onabort=()=>no(t.error)});
+const tx=(stores,fn)=>new Promise((ok,no)=>{const t=db.transaction(stores,'readwrite');fn(...stores.map(n=>t.objectStore(n)));t.oncomplete=()=>ok();t.onerror=t.onabort=()=>no(t.error)});
+const rmItem=it=>tx(['imgs','blobs'],(i,b)=>{i.delete(it.id);if(it.kind==='v'){for(let j=0;j<(it.nch||0);j++)b.delete(it.id+'#'+j)}else b.delete(it.id)});
 
 const enc=async(buf,k=key)=>{const iv=crypto.getRandomValues(new Uint8Array(12));return{iv,data:await crypto.subtle.encrypt({name:'AES-GCM',iv},k,buf)}};
 const dec=(o,k=key)=>crypto.subtle.decrypt({name:'AES-GCM',iv:o.iv},k,o.data);
 const text=s=>new TextEncoder().encode(s);
-const CH=4*1024*1024,MAXV=300*1024*1024,EXT={'video/quicktime':'mov','video/mp4':'mp4','video/webm':'webm','image/jpeg':'jpg'};let vseq=0;
-async function encFile(f,k){const out=[];for(let o=0;o<f.size;o+=CH)out.push(await enc(await f.slice(o,o+CH).arrayBuffer(),k));return out}
-async function decChunks(a){const p=[];for(const c of a)p.push(await dec(c));return p}
+const CH=4*1024*1024,MAXV=300*1024*1024,EXT={'video/quicktime':'mov','video/mp4':'mp4','video/webm':'webm','image/jpeg':'jpg'};
 async function derive(pass,salt){const base=await crypto.subtle.importKey('raw',text(pass),'PBKDF2',false,['deriveKey']);
 return crypto.subtle.deriveKey({name:'PBKDF2',salt,iterations:600000,hash:'SHA-256'},base,{name:'AES-GCM',length:256},false,['encrypt','decrypt'])}
 
-function show(id){for(const s of ['conv','lock','home','col'])$(s).hidden=s!==id;window.scrollTo(0,0)}
+function show(id){for(const s of ['conv','lock','home','col'])$(s).hidden=s!==id;$('hide').hidden=!(id==='home'||id==='col');window.scrollTo(0,0)}
 function clearUrls(){urls.forEach(URL.revokeObjectURL);urls=[];$('grid').replaceChildren()}
 function closeViewer(){const v=$('bigv');v.pause();v.removeAttribute('src');v.load();v.hidden=true;$('viewer').hidden=true;$('big').removeAttribute('src');if(bigUrl)URL.revokeObjectURL(bigUrl);bigUrl=bigBlob=null}
-function lock(){session++;key=null;cur=null;items=[];closeViewer();clearUrls();$('list').replaceChildren();$('colName').textContent='';$('pass').value=$('pass2').value='';show('conv')}
+function lock(){session++;key=null;vault='r';cur=null;items=[];ready=null;closeViewer();clearUrls();$('list').replaceChildren();$('colName').textContent='';$('pass').value=$('pass2').value='';$('bk').disabled=false;$('bk').textContent='Back up everything';show('conv')}
+$('hide').onclick=lock;
+document.addEventListener('touchstart',e=>{if(e.touches.length>=3&&key)lock()},{passive:true});
 
 let timer;
 const stop=()=>clearTimeout(timer);
-$('title').onpointerdown=()=>{timer=setTimeout(async()=>{await open;meta=await req('meta','readonly',s=>s.get('m'));
-$('lockTitle').textContent=meta?'Enter passcode':'Create passcode';$('pass2').hidden=!!meta;show('lock')},1800)};
+$('title').onpointerdown=()=>{timer=setTimeout(async()=>{await open;
+meta=await req('meta','readonly',s=>s.get('m'))||null;meta2=await req('meta','readonly',s=>s.get('d'))||null;
+mode=meta?'enter':'create';$('lockTitle').textContent=meta?'Enter passcode':'Create passcode';$('pass2').hidden=!!meta;$('restore').hidden=false;show('lock')},1800)};
 $('title').onpointerup=$('title').onpointerleave=$('title').onpointercancel=stop;
 $('title').oncontextmenu=e=>e.preventDefault();
 
 $('go').onclick=async()=>{const p=$('pass').value;$('go').disabled=true;
-try{if(!meta){if(p.length<6)return alert('Use at least 6 characters.');if(p!==$('pass2').value)return alert('Passcodes do not match.');
+try{
+if(mode==='create'){
+if(p.length<6)return alert('Use at least 6 characters.');if(p!==$('pass2').value)return alert('Passcodes do not match.');
 const salt=crypto.getRandomValues(new Uint8Array(16)),k=await derive(p,salt);meta={salt,check:await enc(text('ok'),k)};
-await req('meta','readwrite',s=>s.put(meta,'m'));key=k;navigator.storage?.persist?.()}
-else{const k=await derive(p,meta.salt);try{await dec(meta.check,k)}catch{return alert('Incorrect passcode.')}key=k}
+await req('meta','readwrite',s=>s.put(meta,'m'));key=k;vault='r';mode='enter';navigator.storage?.persist?.()}
+else if(mode==='decoy'){
+if(p.length<6)return alert('Use at least 6 characters.');if(p!==$('pass2').value)return alert('Passcodes do not match.');
+let same=true;try{await dec(meta.check,await derive(p,meta.salt))}catch{same=false}
+if(same)return alert('Choose a passcode different from your main one.');
+const salt=crypto.getRandomValues(new Uint8Array(16)),k=await derive(p,salt);meta2={salt,check:await enc(text('ok'),k)};
+await req('meta','readwrite',s=>s.put(meta2,'d'));mode='enter';
+alert('Decoy passcode set. Unlock with it to fill the decoy with harmless images.')}
+else{
+let k=await derive(p,meta.salt),ok=true;try{await dec(meta.check,k)}catch{ok=false}
+if(ok){key=k;vault='r'}
+else if(meta2){k=await derive(p,meta2.salt);try{await dec(meta2.check,k)}catch{return alert('Incorrect passcode.')}key=k;vault='d'}
+else return alert('Incorrect passcode.')}
 $('pass').value=$('pass2').value='';await home()}finally{$('go').disabled=false}};
-$('cancel').onclick=lock;$('lockNow').onclick=lock;
+$('cancel').onclick=()=>{if(mode==='decoy'){mode='enter';home()}else lock()};
+$('lockNow').onclick=lock;
 
-async function home(){const s=session,cols=await req('cols','readonly',x=>x.getAll()),buttons=[];
-for(const c of cols){const name=new TextDecoder().decode(await dec(c.name)),b=document.createElement('button');b.textContent=name;b.onclick=()=>openCol(c,name);buttons.push(b)}
-if(s!==session)return;clearUrls();$('list').replaceChildren(...buttons);show('home')}
+async function home(){const s=session,k=key,cols=(await req('cols','readonly',x=>x.getAll())).filter(c=>(c.v||'r')===vault),buttons=[];
+for(const c of cols){const name=new TextDecoder().decode(await dec(c.name,k)),b=document.createElement('button');b.textContent=name;b.onclick=()=>openCol(c,name);buttons.push(b)}
+if(s!==session)return;clearUrls();$('list').replaceChildren(...buttons);
+$('more').hidden=vault!=='r';$('decoy').textContent=meta2?'Change decoy passcode':'Set decoy passcode';$('nodecoy').hidden=!meta2;
+$('bk').textContent=ready?'Save backup file':'Back up everything';show('home')}
 $('newCol').onclick=async()=>{const n=prompt('Collection name')?.trim();if(!n||!key)return;
-const c={id:crypto.randomUUID(),name:await enc(text(n))};await req('cols','readwrite',s=>s.put(c));home()};
+const c={id:crypto.randomUUID(),v:vault,name:await enc(text(n))};await req('cols','readwrite',s=>s.put(c));home()};
+
+$('decoy').onclick=()=>{mode='decoy';$('lockTitle').textContent='Set decoy passcode';$('pass2').hidden=false;$('restore').hidden=true;$('pass').value=$('pass2').value='';show('lock')};
+$('nodecoy').onclick=async()=>{if(!confirm('Remove the decoy passcode and everything stored in the decoy?'))return;
+for(const c of await req('cols','readonly',s=>s.getAll()))if(c.v==='d'){for(const it of await req('imgs','readonly',x=>x.index('col').getAll(c.id)))await rmItem(it);await req('cols','readwrite',s=>s.delete(c.id))}
+await req('meta','readwrite',s=>s.delete('d'));meta2=null;home()};
 
 async function openCol(c,name){cur=c;$('colName').textContent=name;show('col');await grid()}
-async function grid(){const s=session,c=cur.id;clearUrls();items=await req('imgs','readonly',x=>x.index('col').getAll(c));items.sort((a,b)=>a.at-b.at);
-for(const [i,it] of items.entries()){const buf=await dec(it.thumb);if(s!==session||cur?.id!==c)return;
+async function grid(){const s=session,k=key,c=cur.id;clearUrls();items=await req('imgs','readonly',x=>x.index('col').getAll(c));items.sort((a,b)=>a.at-b.at);
+for(const [i,it] of items.entries()){const buf=await dec(it.thumb,k);if(s!==session||cur?.id!==c)return;
 const img=new Image();img.src=URL.createObjectURL(new Blob([buf],{type:'image/jpeg'}));urls.push(img.src);img.onclick=()=>view(i);$('grid').append(img)}}
 $('back').onclick=()=>{cur=null;home()};
 $('rename').onclick=async()=>{const n=prompt('New name',$('colName').textContent)?.trim();if(!n||!key)return;
 cur.name=await enc(text(n));await req('cols','readwrite',s=>s.put(cur));$('colName').textContent=n};
 $('delCol').onclick=async()=>{if(!confirm('Delete this collection and all its images?'))return;
-for(const it of await req('imgs','readonly',x=>x.index('col').getAll(cur.id)))await req('imgs','readwrite',s=>s.delete(it.id));
+for(const it of await req('imgs','readonly',x=>x.index('col').getAll(cur.id)))await rmItem(it);
 await req('cols','readwrite',s=>s.delete(cur.id));cur=null;home()};
 
 async function vthumb(file){const u=URL.createObjectURL(file),c=document.createElement('canvas');c.width=c.height=300;const x=c.getContext('2d');x.fillStyle='#222';x.fillRect(0,0,300,300);
@@ -141,23 +185,79 @@ $('add').onclick=()=>{picking=true;$('file').click()};
 $('file').oncancel=()=>picking=false;
 $('file').onchange=async e=>{picking=false;const files=[...e.target.files],k=key,c=cur?.id;e.target.value='';if(!k||!c)return;
 let failed=0,tooBig=[];$('add').disabled=true;$('add').textContent='Adding…';
-for(const f of files){try{const vid=f.type.startsWith('video/');if(vid&&f.size>MAXV){failed++;tooBig.push(f.name+' ('+Math.round(f.size/1048576)+' MB)');continue}
-const rec={id:crypto.randomUUID(),col:c,at:Date.now(),type:f.type,kind:vid?'v':'i',thumb:await enc(await(vid?vthumb(f):thumb(f)),k)};
-if(vid)rec.chunks=await encFile(f,k);else rec.full=await enc(await f.arrayBuffer(),k);
-await req('imgs','readwrite',s=>s.put(rec))}catch{failed++}}
+for(const f of files){let id=null,n=0;try{const vid=f.type.startsWith('video/');if(vid&&f.size>MAXV){failed++;tooBig.push(f.name+' ('+Math.round(f.size/1048576)+' MB)');continue}
+id=crypto.randomUUID();const rec={id,col:c,at:Date.now(),type:f.type,kind:vid?'v':'i',thumb:await enc(await(vid?vthumb(f):thumb(f)),k)};
+if(vid){for(let o=0;o<f.size;o+=CH,n++){const ce=await enc(await f.slice(o,o+CH).arrayBuffer(),k);await tx(['blobs'],b=>b.put({id:id+'#'+n,c:ce}))}rec.nch=n;await tx(['imgs'],i=>i.put(rec))}
+else{const full=await enc(await f.arrayBuffer(),k);await tx(['imgs','blobs'],(i,b)=>{i.put(rec);b.put({id,full})})}}
+catch{failed++;if(id)await tx(['blobs'],b=>{for(let j=0;j<=n;j++)b.delete(id+'#'+j)}).catch(()=>{})}}
 $('add').disabled=false;$('add').textContent='+ Add photos or videos';if(failed)alert(failed+' item(s) could not be added.'+(tooBig.length?' Too large (limit 300 MB): '+tooBig.join(', '):''));if(key&&cur?.id===c)grid()};
 
-async function view(i){const s=session,n=++vseq;idx=(i+items.length)%items.length;const it=items[idx],vid=it.kind==='v';
-const buf=vid?await decChunks(it.chunks):await dec(it.full);if(s!==session||n!==vseq)return;
-closeViewer();bigBlob=new Blob(vid?buf:[buf],{type:it.type});bigUrl=URL.createObjectURL(bigBlob);
+async function view(i){const s=session,n=++vseq,k=key;idx=(i+items.length)%items.length;const it=items[idx],vid=it.kind==='v';let blob;
+if(vid){blob=new Blob([],{type:it.type});for(let j=0;j<(it.nch||0);j++){const r=await req('blobs','readonly',x=>x.get(it.id+'#'+j));if(s!==session||n!==vseq)return;blob=new Blob([blob,await dec(r.c,k)],{type:it.type})}}
+else{const r=await req('blobs','readonly',x=>x.get(it.id));if(s!==session||n!==vseq)return;blob=new Blob([await dec(r.full,k)],{type:it.type})}
+if(s!==session||n!==vseq)return;
+closeViewer();bigBlob=blob;bigUrl=URL.createObjectURL(blob);
 const v=$('bigv'),m=$('big');v.hidden=!vid;m.hidden=vid;if(vid)v.src=bigUrl;else m.src=bigUrl;$('viewer').hidden=false}
 $('prev').onclick=()=>view(idx-1);$('next').onclick=()=>view(idx+1);$('close').onclick=closeViewer;
 let x0=0;$('big').ontouchstart=e=>x0=e.touches[0].clientX;
 $('big').ontouchend=e=>{const d=e.changedTouches[0].clientX-x0;if(Math.abs(d)>50)view(idx+(d<0?1:-1))};
-$('del').onclick=async()=>{if(!confirm('Delete this image?'))return;await req('imgs','readwrite',s=>s.delete(items[idx].id));closeViewer();grid()};
-$('save').onclick=async()=>{const f=new File([bigBlob],'media.'+(EXT[bigBlob.type]||bigBlob.type.split('/')[1]||'bin'),{type:bigBlob.type});
-if(navigator.canShare?.({files:[f]})){picking=true;try{await navigator.share({files:[f]})}catch{}picking=false}
-else{const a=document.createElement('a');a.href=bigUrl;a.download=f.name;a.click()}};
+$('del').onclick=async()=>{if(!confirm('Delete this image?'))return;await rmItem(items[idx]);closeViewer();grid()};
+function dl(f){const u=URL.createObjectURL(f),a=document.createElement('a');a.href=u;a.download=f.name;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(u),60000)}
+async function shareFile(f){picking=true;try{if(navigator.canShare?.({files:[f]}))await navigator.share({files:[f]});else dl(f)}catch(e){if(e.name!=='AbortError')dl(f)}finally{picking=false}}
+$('save').onclick=()=>shareFile(new File([bigBlob],'media.'+(EXT[bigBlob.type]||bigBlob.type.split('/')[1]||'bin'),{type:bigBlob.type}));
+
+async function buildBackup(){
+let parts=[],off=0,out=new Blob([text('CVB1')]);
+const ref=b=>{const u=b instanceof Uint8Array?b:new Uint8Array(b);parts.push(u);const r={o:off,l:u.byteLength};off+=u.byteLength;return r};
+const eref=e=>({iv:ref(e.iv),data:ref(e.data)}),flush=()=>{out=new Blob([out,...parts]);parts=[]};
+const H={meta:[],cols:[],imgs:[]};
+for(const k of ['m','d']){const m=await req('meta','readonly',s=>s.get(k));if(m)H.meta.push({k,salt:ref(m.salt),check:eref(m.check)})}
+for(const c of await req('cols','readonly',s=>s.getAll()))H.cols.push({id:c.id,v:c.v||'r',name:eref(c.name)});
+flush();
+for(const it of await req('imgs','readonly',s=>s.getAll())){
+const d={id:it.id,col:it.col,at:it.at,type:it.type,kind:it.kind==='v'?'v':'i',thumb:eref(it.thumb)};
+if(d.kind==='v'){d.chunks=[];for(let j=0;j<(it.nch||0);j++){const r=await req('blobs','readonly',s=>s.get(it.id+'#'+j));d.chunks.push(eref(r.c));flush()}}
+else{const r=await req('blobs','readonly',s=>s.get(it.id));d.full=eref(r.full)}
+H.imgs.push(d);flush()}
+const hb=text(JSON.stringify(H)),ft=new DataView(new ArrayBuffer(8));ft.setUint32(0,hb.length);ft.setUint32(4,0x454e4421);
+return new File([out,hb,ft.buffer],'converter-'+new Date().toISOString().slice(0,10).replace(/-/g,'')+'.dat',{type:'application/octet-stream'})}
+$('bk').onclick=async()=>{
+if(ready){const f=ready;await shareFile(f);ready=null;$('bk').textContent='Back up everything';return}
+const s=session;$('bk').disabled=true;$('bk').textContent='Preparing…';
+try{const f=await buildBackup();if(s!==session)return;ready=f;$('bk').textContent='Save backup file'}
+catch{if(s===session){alert('Backup failed.');$('bk').textContent='Back up everything'}}
+finally{if(s===session)$('bk').disabled=false}};
+
+async function restoreFrom(file,prog){
+const bad=()=>{throw new Error('bad')},L=file.size;if(L<20)bad();
+const foot=new DataView(await file.slice(L-8).arrayBuffer());if(foot.getUint32(4)!==0x454e4421)bad();
+const hl=foot.getUint32(0),end=L-8-hl;if(end<4)bad();
+if(new TextDecoder().decode(await file.slice(0,4).arrayBuffer())!=='CVB1')bad();
+let H;try{H=JSON.parse(new TextDecoder().decode(await file.slice(end,L-8).arrayBuffer()))}catch{bad()}
+const refs=[];(function w(x){if(x&&typeof x==='object'){if(typeof x.o==='number'&&typeof x.l==='number')refs.push(x);else Object.values(x).forEach(w)}})(H);
+if(!Array.isArray(H.meta)||!H.meta.some(m=>m.k==='m')||!Array.isArray(H.cols)||!Array.isArray(H.imgs)||refs.some(r=>r.o<0||r.l<0||4+r.o+r.l>end))bad();
+const bin=async(r,u8)=>{const b=await file.slice(4+r.o,4+r.o+r.l).arrayBuffer();return u8?new Uint8Array(b):b};
+const encR=async e=>({iv:await bin(e.iv,1),data:await bin(e.data)});
+const metas=[];for(const m of H.meta)metas.push([m.k,{salt:await bin(m.salt,1),check:await encR(m.check)}]);
+const cols=[];for(const c of H.cols)cols.push({id:c.id,v:c.v,name:await encR(c.name)});
+await new Promise((ok,no)=>{const t=db.transaction(['meta','cols','imgs','blobs'],'readwrite');
+for(const n of ['meta','cols','imgs','blobs'])t.objectStore(n).clear();
+metas.forEach(([k,v])=>t.objectStore('meta').put(v,k));cols.forEach(c=>t.objectStore('cols').put(c));
+t.oncomplete=ok;t.onerror=t.onabort=()=>no(t.error)});
+let i=0;for(const d of H.imgs){const rec={id:d.id,col:d.col,at:d.at,type:d.type,kind:d.kind,thumb:await encR(d.thumb)};
+if(d.kind==='v'){const ch=d.chunks;for(let j=0;j<ch.length;j++){const ce=await encR(ch[j]);await tx(['blobs'],b=>b.put({id:d.id+'#'+j,c:ce}))}rec.nch=ch.length;await tx(['imgs'],x=>x.put(rec))}
+else{const full=await encR(d.full);await tx(['imgs','blobs'],(x,b)=>{x.put(rec);b.put({id:d.id,full})})}
+prog(++i+'/'+H.imgs.length)}}
+$('restore').onclick=()=>{picking=true;$('rfile').click()};
+$('rfile').oncancel=()=>picking=false;
+$('rfile').onchange=async e=>{picking=false;const f=e.target.files[0];e.target.value='';if(!f)return;
+if(meta&&!confirm('This replaces everything currently stored in this app with the backup. Continue?'))return;
+const b=$('restore');b.disabled=true;b.textContent='Restoring…';
+try{await restoreFrom(f,p=>b.textContent='Restoring… '+p);
+meta=await req('meta','readonly',s=>s.get('m'))||null;meta2=await req('meta','readonly',s=>s.get('d'))||null;
+mode='enter';$('lockTitle').textContent='Enter passcode';$('pass2').hidden=true;alert('Backup restored. Enter your passcode.')}
+catch(err){alert(err&&err.message==='bad'?'That file is not a valid backup.':'Restore failed.')}
+finally{b.disabled=false;b.textContent='Restore from backup'}};
 
 document.addEventListener('visibilitychange',()=>{if(document.hidden){away=Date.now();stop();if(!picking)lock()}
 else if(picking&&Date.now()-away>60000){picking=false;lock()}});
